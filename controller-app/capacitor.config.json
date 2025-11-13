@@ -2,10 +2,5 @@
   "appId": "com.esp32.robot.controller",
   "appName": "ESP32 Robot Controller",
   "webDir": "dist",
-  "bundledWebRuntime": false,
-  "plugins": {
-    "BluetoothSerial": {
-      "delimiter": "\n"
-    }
-  }
+  "bundledWebRuntime": false
 }

@@ -1,84 +1,280 @@
-// Bluetooth-based smart robot control with ultrasonic scanner
-#include <BluetoothSerial.h>
+// Wi-Fi based smart robot control with embedded web dashboard
+#include <WiFi.h>
+#include <WebServer.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <ESP32Servo.h>
 
-// Motor driver (L298N)
-#define IN1 25
-#define IN2 26
-#define IN3 27
-#define IN4 14
+// --------------------------- Hardware Mapping ---------------------------
+constexpr uint8_t IN1 = 25;   // Motor driver (L298N)
+constexpr uint8_t IN2 = 26;
+constexpr uint8_t IN3 = 27;
+constexpr uint8_t IN4 = 14;
 
-// Ultrasonic sensor (HC-SR04)
-#define TRIG_PIN 32
-#define ECHO_PIN 33
+constexpr uint8_t TRIG_PIN = 32;  // Ultrasonic sensor (HC-SR04)
+constexpr uint8_t ECHO_PIN = 33;
 
-// Servo mounting the ultrasonic sensor
-#define SERVO_PIN 23
+constexpr uint8_t SERVO_PIN = 23; // Sensor servo (kept centred)
 
-// Outputs
-#define BUZZER_PIN 13
-#define LED_PIN 12
+constexpr uint8_t BUZZER_PIN = 13;
+constexpr uint8_t LED_PIN = 12;
 
-// Analog input
-#define MQ2_PIN 35
+constexpr uint8_t MQ2_PIN = 35;   // Gas sensor input
 
-// OLED
-#define SCREEN_WIDTH 128
-#define SCREEN_HEIGHT 64
-#define OLED_RESET -1
+constexpr uint8_t SCREEN_WIDTH = 128; // OLED
+constexpr uint8_t SCREEN_HEIGHT = 64;
+constexpr int OLED_RESET = -1;
 
-// Servo scan parameters
-constexpr int SERVO_LEFT_ANGLE = 135;
 constexpr int SERVO_CENTER_ANGLE = 90;
-constexpr int SERVO_RIGHT_ANGLE = 45;
-constexpr unsigned long SERVO_SETTLE_MS = 200;
 
-// Diagnostics timing
 constexpr unsigned long TELEMETRY_INTERVAL_MS = 250;
-constexpr unsigned long OLED_UPDATE_INTERVAL_MS = 200;
+constexpr unsigned long OLED_UPDATE_INTERVAL_MS = 250;
 
-BluetoothSerial SerialBT;
-Servo myServo;
+// --------------------------- Network Settings ---------------------------
+// Fill these in with your Wi-Fi credentials before flashing
+const char* WIFI_SSID = "abc";
+const char* WIFI_PASSWORD = "12345678";
+
+WebServer server(80);
+
+Servo sensorServo;
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
-// Scanner / servo state
-unsigned long lastServoMove = 0;
-
-// Telemetry timers
 unsigned long lastTelemetrySend = 0;
 unsigned long lastOledUpdate = 0;
 
-// Sensor data (single ultrasonic distance read)
-int dist = 999;
+int distanceCm = 999;
 int gasValue = 0;
 
-// Mode tracking
 bool autonomousMode = false;
 bool obstacleAlertActive = false;
 
-// Motion descriptions
 const char* currentMotion = "Stopped";
 const char* lastManualDirection = "Stopped";
 
-// Forward declarations
-void runScanner();
-void runAutonomousMode();
-void sendDiagnosisData();
-void updateOLED();
-void processBluetooth();
-void handleCommand(char command, const char* source);
+// --------------------------- HTML Dashboard -----------------------------
+static constexpr const char INDEX_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ESP32 Robot Controller</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: #07090f;
+      color: #f5f7ff;
+    }
+    body {
+      margin: 0;
+      display: flex;
+      min-height: 100vh;
+      align-items: center;
+      justify-content: center;
+    }
+    .card {
+      width: min(440px, 94vw);
+      padding: 26px;
+      border-radius: 18px;
+      background: linear-gradient(160deg, rgba(22,26,38,0.96), rgba(12,15,28,0.94));
+      box-shadow: 0 24px 65px rgba(0,0,0,0.4);
+      border: 1px solid rgba(90,104,160,0.18);
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    h1 { margin: 0; font-size: 1.6rem; letter-spacing: 0.06em; }
+    .status { color: #97a2cc; min-height: 1.2rem; font-size: 0.95rem; }
+    button {
+      border: none;
+      border-radius: 12px;
+      padding: 14px;
+      font-weight: 600;
+      font-size: 1rem;
+      cursor: pointer;
+      transition: transform 0.1s ease, opacity 0.2s ease;
+    }
+    button:active { transform: scale(0.96); }
+    button:disabled { opacity: 0.52; cursor: not-allowed; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    .drive-btn {
+      height: 80px;
+      background: rgba(36,40,58,0.88);
+      color: #e6e8ff;
+      font-size: 1.6rem;
+      border: 1px solid rgba(124,138,235,0.28);
+    }
+    .drive-btn.stop {
+      background: rgba(220,38,38,0.18);
+      color: #fca5a5;
+      border-color: rgba(248,113,113,0.4);
+    }
+    .cta {
+      width: 100%;
+      background: linear-gradient(135deg, #3b82f6, #6366f1);
+      color: #fff;
+    }
+    .auto-toggle {
+      background: rgba(21,128,61,0.14);
+      border: 1px solid rgba(34,197,94,0.32);
+      color: #86efac;
+    }
+    .auto-toggle.on {
+      background: rgba(34,197,94,0.2);
+      border-color: rgba(34,197,94,0.55);
+      color: #4ade80;
+    }
+    .telemetry {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+      font-size: 0.95rem;
+      color: #c3c7e6;
+    }
+    .footer { font-size: 0.75rem; color: #7a809f; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div>
+      <h1>ESP32 Robot Controller</h1>
+      <div class="status" id="status">Connecting...</div>
+      <div style="font-size:0.8rem;color:#6d7595" id="ip"></div>
+    </div>
+    <button class="cta" id="refresh" onclick="refreshTelemetry(true)">Refresh Telemetry</button>
+    <div class="grid">
+      <div></div>
+      <button class="drive-btn" onclick="sendCommand('f')">▲</button>
+      <div></div>
+      <button class="drive-btn" onclick="sendCommand('l')">◀</button>
+      <button class="drive-btn stop" onclick="sendCommand('s')">■</button>
+      <button class="drive-btn" onclick="sendCommand('r')">▶</button>
+      <div></div>
+      <button class="drive-btn" onclick="sendCommand('b')">▼</button>
+      <div></div>
+    </div>
+    <button class="auto-toggle" id="auto" onclick="sendCommand('a')">AUTO OFF</button>
+    <div class="telemetry">
+      <div>Distance: <span id="distance">--</span> cm</div>
+      <div>Gas: <span id="gas">--</span></div>
+      <div>Mode: <span id="mode">MANUAL</span></div>
+      <div>Motion: <span id="motion">Stopped</span></div>
+    </div>
+    <div class="footer">Control panel served directly by ESP32 · Keep page open while driving</div>
+  </div>
+  <script>
+    async function refreshTelemetry(forceButton) {
+      try {
+        const res = await fetch('/telemetry');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        document.getElementById('distance').textContent = data.dist;
+        document.getElementById('gas').textContent = data.gas;
+        document.getElementById('mode').textContent = data.auto ? 'AUTO' : 'MANUAL';
+        document.getElementById('motion').textContent = data.motion;
+        document.getElementById('status').textContent = data.status;
+        document.getElementById('ip').textContent = data.ip ? 'Device IP: ' + data.ip : '';
+        const autoBtn = document.getElementById('auto');
+        if (data.auto) {
+          autoBtn.classList.add('on');
+          autoBtn.textContent = 'AUTO ON';
+        } else {
+          autoBtn.classList.remove('on');
+          autoBtn.textContent = 'AUTO OFF';
+        }
+        if (forceButton) {
+          const btn = document.getElementById('refresh');
+          btn.textContent = 'Telemetry Updated';
+          setTimeout(() => btn.textContent = 'Refresh Telemetry', 1500);
+        }
+      } catch (err) {
+        document.getElementById('status').textContent = 'Telemetry unavailable';
+      }
+    }
+
+    async function sendCommand(cmd) {
+      try {
+        const res = await fetch('/command?cmd=' + encodeURIComponent(cmd));
+        if (!res.ok) throw new Error('Command failed');
+        const data = await res.json();
+        document.getElementById('status').textContent = data.status;
+        refreshTelemetry();
+      } catch (err) {
+        document.getElementById('status').textContent = 'Command error';
+      }
+    }
+
+    setInterval(refreshTelemetry, 1000);
+    refreshTelemetry();
+  </script>
+</body>
+</html>
+)HTML";
+
+// --------------------------- Forward Declarations -----------------------
 void handleObstacle();
 int readUltrasonic();
-void moveMotors(int leftDirection, int rightDirection);
+void runAutonomousMode();
 void moveForward();
 void moveBackward();
 void turnLeft();
 void turnRight();
 void stopMotors();
+void moveMotors(int leftDir, int rightDir);
+void updateTelemetry();
+void updateOLED();
+void handleCommand(char command, const char* source);
 
+// --------------------------- Utility Helpers ---------------------------
+String buildTelemetryJson() {
+  char buffer[192];
+  IPAddress ip = WiFi.localIP();
+  snprintf(
+    buffer,
+    sizeof(buffer),
+    "{\"dist\":%d,\"gas\":%d,\"auto\":%s,\"motion\":\"%s\",\"status\":\"%s\",\"ip\":\"%u.%u.%u.%u\"}",
+    distanceCm,
+    gasValue,
+    autonomousMode ? "true" : "false",
+    currentMotion,
+    autonomousMode ? "Autonomous navigation" : "Manual control ready",
+    ip[0], ip[1], ip[2], ip[3]
+  );
+  return String(buffer);
+}
+
+void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+void handleCommandRoute() {
+  if (!server.hasArg("cmd") || server.arg("cmd").isEmpty()) {
+    server.send(400, "application/json", "{\"error\":\"missing cmd\"}");
+    return;
+  }
+
+  char command = server.arg("cmd").charAt(0);
+  handleCommand(command, "HTTP");
+  server.send(200, "application/json", buildTelemetryJson());
+}
+
+void handleTelemetryRoute() {
+  updateTelemetry();
+  server.send(200, "application/json", buildTelemetryJson());
+}
+
+void handleNotFound() {
+  server.send(404, "text/plain", "Not found");
+}
+
+// --------------------------- Setup / Loop -------------------------------
 void setup() {
   Serial.begin(115200);
 
@@ -90,15 +286,13 @@ void setup() {
   pinMode(ECHO_PIN, INPUT);
   pinMode(BUZZER_PIN, OUTPUT);
   pinMode(LED_PIN, OUTPUT);
-  pinMode(MQ2_PIN, INPUT);
 
   stopMotors();
   digitalWrite(BUZZER_PIN, LOW);
   digitalWrite(LED_PIN, LOW);
 
-  myServo.attach(SERVO_PIN);
-  myServo.write(SERVO_CENTER_ANGLE);
-  lastServoMove = millis();
+  sensorServo.attach(SERVO_PIN);
+  sensorServo.write(SERVO_CENTER_ANGLE);
 
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println(F("SSD1306 allocation failed"));
@@ -114,63 +308,59 @@ void setup() {
   display.println("Booting...");
   display.display();
 
-  if (!SerialBT.begin("ESP32_Robot")) {
-    Serial.println("Bluetooth init failed");
-  } else {
-    Serial.println("Bluetooth ready as ESP32_Robot");
+  Serial.println();
+  Serial.println("Connecting to WiFi...");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  unsigned long startAttempt = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(250);
+    Serial.print('.');
+    if (millis() - startAttempt > 20000) {
+      Serial.println("\nWiFi connection timed out, rebooting...");
+      ESP.restart();
+    }
   }
+
+  Serial.printf("\nConnected! IP address: %s\n", WiFi.localIP().toString().c_str());
+
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.println("WiFi connected");
+  display.print("IP: ");
+  display.println(WiFi.localIP());
+  display.display();
+
+  server.on("/", handleRoot);
+  server.on("/command", handleCommandRoute);
+  server.on("/telemetry", handleTelemetryRoute);
+  server.onNotFound(handleNotFound);
+  server.begin();
 }
 
 void loop() {
-  // keep servo centered and read single ultrasonic distance
+  server.handleClient();
+
+  distanceCm = readUltrasonic();
   handleObstacle();
-  dist = readUltrasonic();
-  processBluetooth();
 
   if (autonomousMode) {
     runAutonomousMode();
   }
 
-  sendDiagnosisData();
+  updateTelemetry();
   updateOLED();
 }
 
-void processBluetooth() {
-  while (SerialBT.available()) {
-    char cmd = static_cast<char>(SerialBT.read());
-    handleCommand(cmd, "Bluetooth");
-  }
-}
-
-// No multi-point scanner: servo remains centered and we read single distance
-// (If you want to sweep later, implement a timed sweep here and set `dist`.)
-
-void runAutonomousMode() {
-  // Use single distance reading to avoid obstacles
-  if (dist > 0 && dist < 20) {
-    stopMotors();
-    // simple avoidance: turn right by default
-    turnRight();
-  } else {
-    moveForward();
-  }
-}
-
-void sendDiagnosisData() {
+// --------------------------- Core Logic ---------------------------------
+void updateTelemetry() {
   unsigned long now = millis();
   if (now - lastTelemetrySend < TELEMETRY_INTERVAL_MS) {
     return;
   }
-
   lastTelemetrySend = now;
   gasValue = analogRead(MQ2_PIN);
-
-  char payload[64];
-  // Send single distance value plus gas and mode
-  snprintf(payload, sizeof(payload),
-           "{\"dist\": %d, \"gas\": %d, \"auto\": %s}",
-           dist, gasValue, autonomousMode ? "true" : "false");
-  SerialBT.println(payload);
 }
 
 void updateOLED() {
@@ -178,7 +368,6 @@ void updateOLED() {
   if (now - lastOledUpdate < OLED_UPDATE_INTERVAL_MS) {
     return;
   }
-
   lastOledUpdate = now;
 
   display.clearDisplay();
@@ -186,36 +375,31 @@ void updateOLED() {
   display.setTextColor(SSD1306_WHITE);
 
   display.setCursor(0, 0);
-  if (SerialBT.hasClient()) {
-    display.println("Client Connected!");
+  if (WiFi.status() == WL_CONNECTED) {
+    display.println("WiFi OK");
+    display.print("IP ");
+    display.println(WiFi.localIP());
   } else {
-    display.println("Pair: ESP32_Robot");
-  }
-
-  display.setCursor(0, 12);
-  if (autonomousMode) {
-    display.println("Mode: AUTO MODE");
-  } else {
-    display.print("Mode: MANUAL: ");
-    display.println(lastManualDirection);
+    display.println("WiFi lost!");
   }
 
   display.setCursor(0, 24);
-  display.print("Distance:");
-  display.println(dist);
+  display.print("Mode: ");
+  display.println(autonomousMode ? "AUTO" : lastManualDirection);
 
   display.setCursor(0, 36);
-  display.print("G:");
+  display.print("Dist: ");
+  display.println(distanceCm);
+
+  display.setCursor(0, 48);
+  display.print("Gas: ");
   display.println(gasValue);
 
   display.display();
 }
 
 void handleCommand(char command, const char* source) {
-  Serial.print("Command '");
-  Serial.print(command);
-  Serial.print("' from ");
-  Serial.println(source);
+  Serial.printf("Command '%c' from %s\n", command, source);
 
   switch (command) {
     case 'f':
@@ -259,8 +443,17 @@ void handleCommand(char command, const char* source) {
   }
 }
 
+void runAutonomousMode() {
+  if (distanceCm > 0 && distanceCm < 20) {
+    stopMotors();
+    turnRight();
+  } else {
+    moveForward();
+  }
+}
+
 void handleObstacle() {
-  bool close = (dist_center > 0 && dist_center < 15);
+  bool close = (distanceCm > 0 && distanceCm < 15);
   if (close == obstacleAlertActive) {
     return;
   }
@@ -289,11 +482,11 @@ int readUltrasonic() {
   return cm;
 }
 
-void moveMotors(int leftDirection, int rightDirection) {
-  if (leftDirection > 0) {
+void moveMotors(int leftDir, int rightDir) {
+  if (leftDir > 0) {
     digitalWrite(IN1, HIGH);
     digitalWrite(IN2, LOW);
-  } else if (leftDirection < 0) {
+  } else if (leftDir < 0) {
     digitalWrite(IN1, LOW);
     digitalWrite(IN2, HIGH);
   } else {
@@ -301,10 +494,10 @@ void moveMotors(int leftDirection, int rightDirection) {
     digitalWrite(IN2, LOW);
   }
 
-  if (rightDirection > 0) {
+  if (rightDir > 0) {
     digitalWrite(IN3, HIGH);
     digitalWrite(IN4, LOW);
-  } else if (rightDirection < 0) {
+  } else if (rightDir < 0) {
     digitalWrite(IN3, LOW);
     digitalWrite(IN4, HIGH);
   } else {
